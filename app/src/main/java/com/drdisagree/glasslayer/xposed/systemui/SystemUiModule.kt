@@ -21,6 +21,7 @@ object SystemUiModule {
         "DozeTracker" to DozeTracker::install,
         "ShadeGlass" to ShadeGlass::install,
         "QsTileGlass" to QsTileGlass::install,
+        "QsControlProbe" to QsControlProbe::install,
         "QsFooterGlass" to QsFooterGlass::install,
         "BrightnessGlass" to BrightnessGlass::install,
         "MediaGlass" to MediaGlass::install,
