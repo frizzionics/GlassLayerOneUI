@@ -3,105 +3,228 @@ package com.drdisagree.glasslayer.xposed.systemui
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import com.drdisagree.glasslayer.xposed.hook.HookEnv
 import com.drdisagree.glasslayer.xposed.hook.hookAllAfter
 import com.drdisagree.glasslayer.xposed.hook.hookAllBefore
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * TEMPORARY DIAGNOSTIC - not a feature. Remove by deleting this file and the single
+ * TEMPORARY DIAGNOSTIC (probe 2) - not a feature. Remove by deleting this file and the single
  * "QsControlProbe" line in SystemUiModule.installers.
  *
- * Positive control for Quick Settings on One UI 8.5. Every earlier test hooked Samsung's
- * tile composables and never produced an on-screen effect, so it was unknown whether hooks
- * take effect in the QS area at all. This probe uses only mechanisms already proven on
- * this device:
- *  - a plain View draw hook (same technique as NotificationGlass hooking
- *    NotificationBackgroundView.onDraw) on QSContainerImpl.dispatchDraw, painting a
- *    translucent magenta rectangle behind the container's children;
- *  - log-only hooks on methods Samsung's own logs show running when QS opens.
+ * Probe 1 showed that a plain View draw hook on QSContainerImpl.dispatchDraw works in Quick
+ * Settings, and that all of Samsung's QS UI is one AndroidComposeView inside that container.
+ * This probe answers: where does each panel/tile sit, and can we read that?
  *
- * Reading the result:
- *  - magenta visible + "dispatchDraw" lines: View-level hooks work in QS, so the tile
- *    composable targets were the problem, not the hooking setup;
- *  - "dispatchDraw" lines but no magenta: hook fires, painting is covered or clipped;
- *  - no PROBE lines at all: hooks installed here do not take effect in QS.
+ *  1. Every ~250 ms it reads Compose's semantics tree by reflection (AndroidComposeView
+ *     .semanticsOwner -> unmerged root node -> children -> boundsInRoot) and draws a coloured
+ *     outline behind the container for each node found (colour = tree depth). One screenshot
+ *     shows which tiles/containers are reachable. It also logs a one-line dump (id, depth,
+ *     bounds, semantics property names) at draw #30, #120 and #400.
+ *  2. It counts PanelTransitionAnimator.slide against SecQSPanelComposeAdapter.setSlideFraction
+ *     (slide calls setSlideFraction). Both counts are printed in the dump line: if slide fires
+ *     and setSlideFraction never does, hooks on that kind of method are being bypassed.
  *
- * Log output is kept tiny on purpose: HookReporter keeps only the last 80 lines.
+ * Reflection uses names confirmed to exist in the One UI 8.5 SystemUI build. Any failure
+ * disables the semantics part and logs once. HookReporter keeps only the last 80 log lines,
+ * so output is kept to a handful of lines.
  */
 object QsControlProbe {
 
     private const val CONTAINER = "${SystemUiModule.PACKAGE}.qs.QSContainerImpl"
     private const val ADAPTER = "${SystemUiModule.PACKAGE}.samsung.quicksetting.SecQSPanelComposeAdapter"
-    private const val COMPOSE_HOST = "${SystemUiModule.PACKAGE}.samsung.quicksetting.SecQSPanelCompose"
+    private const val ANIMATOR = "${SystemUiModule.PACKAGE}.qs.animator.PanelTransitionAnimator"
+    private const val COMPOSE_VIEW = "androidx.compose.ui.platform.AndroidComposeView"
 
-    private const val MAX_TREE_NODES = 40
-    private const val MAX_TREE_DEPTH = 6
+    private const val MAX_NODES = 60
+    private const val MAX_DEPTH = 12
+    private const val REFRESH_MS = 250L
+
+    private class Box(
+        val depth: Int,
+        val id: Int,
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float,
+        val props: String
+    )
 
     private val drawCount = AtomicInteger()
     private val slideCount = AtomicInteger()
-    private val paint = Paint().apply { color = Color.argb(0x66, 0xFF, 0x00, 0xFF) }
+    private val slideFractionCount = AtomicInteger()
+
+    @Volatile
+    private var boxes: List<Box> = emptyList()
+    private var lastRefresh = 0L
+    private var composeRef: WeakReference<View>? = null
+    private var semanticsDisabled = false
+
+    private val strokes = intArrayOf(Color.MAGENTA, Color.CYAN, Color.YELLOW, Color.GREEN).map { stroke ->
+        Paint().apply {
+            color = stroke
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+        }
+    }
 
     fun install(): Int {
         val container = HookEnv.findClass(CONTAINER)
         val adapter = HookEnv.findClass(ADAPTER)
-        val composeHost = HookEnv.findClass(COMPOSE_HOST)
-        HookEnv.log("PROBE classes found: container=${container != null} adapter=${adapter != null} composeHost=${composeHost != null}")
+        val animator = HookEnv.findClass(ANIMATOR)
+        HookEnv.log("PROBE2 classes found: container=${container != null} adapter=${adapter != null} animator=${animator != null}")
 
         var hooks = 0
 
         hooks += container.hookAllBefore("dispatchDraw") { chain ->
             val view = chain.thisObject as? View ?: return@hookAllBefore
             val canvas = chain.args.firstOrNull() as? Canvas ?: return@hookAllBefore
-            canvas.drawRect(0f, 0f, view.width.toFloat(), view.height.toFloat(), paint)
             val n = drawCount.incrementAndGet()
-            if (n == 1 || n == 30 || n % 500 == 0) {
-                HookEnv.log("PROBE QSContainerImpl.dispatchDraw #$n size=${view.width}x${view.height} attached=${view.isAttachedToWindow}")
+
+            val now = SystemClock.uptimeMillis()
+            if (!semanticsDisabled && now - lastRefresh >= REFRESH_MS) {
+                lastRefresh = now
+                try {
+                    refresh(view)
+                } catch (throwable: Throwable) {
+                    semanticsDisabled = true
+                    HookEnv.log("PROBE2 semantics refresh failed, disabled", throwable)
+                }
             }
-            if (n == 1 || n == 30) describeTree(view, n)
-        }
 
-        hooks += container.hookAllAfter("onFinishInflate") { chain, _ ->
-            HookEnv.log("PROBE QSContainerImpl.onFinishInflate fired, view=${chain.thisObject?.javaClass?.name}")
-        }
-
-        hooks += adapter.hookAllAfter("setSlideFraction") { chain, _ ->
-            val n = slideCount.incrementAndGet()
-            if (n == 1 || n % 50 == 0) {
-                HookEnv.log("PROBE SecQSPanelComposeAdapter.setSlideFraction #$n value=${chain.args.firstOrNull()}")
+            for (box in boxes) {
+                canvas.drawRect(box.left, box.top, box.right, box.bottom, strokes[box.depth % strokes.size])
             }
+            if (n == 30 || n == 120 || n == 400) dump(n, view)
         }
 
-        hooks += composeHost.hookAllAfter("attachComposeView") { _, _ ->
-            HookEnv.log("PROBE SecQSPanelCompose.attachComposeView fired")
+        hooks += animator.hookAllAfter("slide") { _, _ ->
+            slideCount.incrementAndGet()
+        }
+
+        hooks += adapter.hookAllAfter("setSlideFraction") { _, _ ->
+            slideFractionCount.incrementAndGet()
         }
 
         return hooks
     }
 
-    private fun describeTree(root: View, n: Int) {
-        val out = StringBuilder("PROBE tree@#").append(n).append(':')
-        var nodes = 0
+    private fun refresh(container: View) {
+        val compose = findCompose(container) ?: return
+        val owner = field(compose, "semanticsOwner") ?: error("no semanticsOwner field")
+        val root = call(owner, "getUnmergedRootSemanticsNode") ?: error("no unmerged root node")
 
-        fun walk(view: View, depth: Int) {
-            if (nodes >= MAX_TREE_NODES || depth > MAX_TREE_DEPTH) return
-            nodes++
-            val name = view.javaClass.name
-            out.append(" | ").append(depth).append(' ').append(name.substringAfterLast('.'))
-                .append(' ').append(view.width).append('x').append(view.height)
-            if (name.contains("ComposeView")) out.append(" [COMPOSE]")
-            if (view is ViewGroup) {
-                for (i in 0 until view.childCount) walk(view.getChildAt(i), depth + 1)
+        val composeLoc = IntArray(2)
+        val containerLoc = IntArray(2)
+        compose.getLocationInWindow(composeLoc)
+        container.getLocationInWindow(containerLoc)
+        val dx = (composeLoc[0] - containerLoc[0]).toFloat()
+        val dy = (composeLoc[1] - containerLoc[1]).toFloat()
+
+        val found = ArrayList<Box>()
+
+        fun walk(node: Any, depth: Int) {
+            if (found.size >= MAX_NODES || depth > MAX_DEPTH) return
+            val rect = call(node, "getBoundsInRoot")
+            if (rect != null) {
+                val left = field(rect, "left") as? Float
+                val top = field(rect, "top") as? Float
+                val right = field(rect, "right") as? Float
+                val bottom = field(rect, "bottom") as? Float
+                if (left != null && top != null && right != null && bottom != null) {
+                    found.add(
+                        Box(
+                            depth,
+                            (field(node, "id") as? Int) ?: -1,
+                            left + dx, top + dy, right + dx, bottom + dy,
+                            propertyNames(node)
+                        )
+                    )
+                }
+            }
+            val children = call(node, "getChildren\$ui_release", false, false) as? List<*> ?: return
+            for (child in children) {
+                if (child != null) walk(child, depth + 1)
             }
         }
 
-        try {
-            walk(root, 0)
-            HookEnv.log(out.toString())
-        } catch (throwable: Throwable) {
-            HookEnv.log("PROBE tree walk failed", throwable)
+        walk(root, 0)
+        boxes = found
+    }
+
+    private fun propertyNames(node: Any): String {
+        val config = call(node, "getConfig") ?: return ""
+        val iterator = call(config, "iterator") as? Iterator<*> ?: return ""
+        val names = ArrayList<String>()
+        while (iterator.hasNext() && names.size < 6) {
+            val entry = iterator.next() as? Map.Entry<*, *> ?: continue
+            val key = entry.key ?: continue
+            names.add((field(key, "name") as? String) ?: key.toString().take(24))
         }
+        return names.joinToString(",")
+    }
+
+    private fun findCompose(root: View): View? {
+        composeRef?.get()?.let { if (it.isAttachedToWindow) return it }
+
+        fun search(view: View, depth: Int): View? {
+            if (view.javaClass.name == COMPOSE_VIEW) return view
+            if (view is ViewGroup && depth < 8) {
+                for (i in 0 until view.childCount) {
+                    search(view.getChildAt(i), depth + 1)?.let { return it }
+                }
+            }
+            return null
+        }
+
+        return search(root, 0)?.also { composeRef = WeakReference(it) }
+    }
+
+    private fun dump(n: Int, view: View) {
+        val out = StringBuilder("PROBE2 sem@#").append(n)
+            .append(" draw=").append(drawCount.get())
+            .append(" slide=").append(slideCount.get())
+            .append(" setSlideFraction=").append(slideFractionCount.get())
+            .append(" nodes=").append(boxes.size)
+            .append(" container=").append(view.width).append('x').append(view.height).append(':')
+        for (box in boxes) {
+            out.append(" | ").append(box.depth).append(' ').append(box.id)
+                .append(" [").append(box.left.toInt()).append(',').append(box.top.toInt())
+                .append(',').append(box.right.toInt()).append(',').append(box.bottom.toInt())
+                .append("] ").append(box.props)
+        }
+        HookEnv.log(out.toString())
+    }
+
+    private fun field(target: Any, name: String): Any? {
+        var type: Class<*>? = target.javaClass
+        while (type != null) {
+            try {
+                val field = type.getDeclaredField(name)
+                field.isAccessible = true
+                return field.get(target)
+            } catch (_: NoSuchFieldException) {
+                type = type.superclass
+            }
+        }
+        return null
+    }
+
+    private fun call(target: Any, name: String, vararg args: Any?): Any? {
+        var type: Class<*>? = target.javaClass
+        while (type != null) {
+            for (method in type.declaredMethods) {
+                if (method.name == name && method.parameterTypes.size == args.size) {
+                    method.isAccessible = true
+                    return method.invoke(target, *args)
+                }
+            }
+            type = type.superclass
+        }
+        return null
     }
 }
