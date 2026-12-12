@@ -22,6 +22,7 @@ object SystemUiModule {
         "ShadeGlass" to ShadeGlass::install,
         "QsTileGlass" to QsTileGlass::install,
         "QsControlProbe" to QsControlProbe::install,
+        "QsSemanticGlass" to QsSemanticGlass::install,
         "QsFooterGlass" to QsFooterGlass::install,
         "BrightnessGlass" to BrightnessGlass::install,
         "MediaGlass" to MediaGlass::install,
