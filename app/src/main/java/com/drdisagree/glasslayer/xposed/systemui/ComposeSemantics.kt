@@ -14,6 +14,10 @@ import java.lang.reflect.Method
  *   SemanticsNode.getChildren$ui_release(Boolean, Boolean), getBoundsInRoot(), getConfig(), id (field)
  *   Rect.left/top/right/bottom (fields), SemanticsConfiguration.iterator(), SemanticsPropertyKey.name (field)
  *
+ * Containers are found by their TestTag, which on One UI 8.5 is a resource id such as
+ * "com.android.systemui:id/tile_layout_background". Tiles are found structurally (OnClick plus
+ * ToggleableState, tile-sized) because their tags are not stable.
+ *
  * Deliberately free of Android imports so it can be unit-tested on a plain JVM.
  * Sizes are compared against the root width, so thresholds scale with screen density.
  */
@@ -22,8 +26,8 @@ object ComposeSemantics {
     class NodeInfo(val props: List<String>, val tag: String?, val description: String?)
 
     class Discovery(
-        /** First large node carrying a TestTag: the rounded panel that holds the tiles. */
-        val panel: Any?,
+        /** Nodes whose TestTag (after "id/") is one of the requested tags, first match per tag. */
+        val containers: Map<String, Any>,
         /** One node per tile whose bounds are the visible circle of that tile. */
         val circles: List<Any>,
         /** Compact descriptions of large nodes, for identifying other containers in logs. */
@@ -88,11 +92,11 @@ object ComposeSemantics {
         return info
     }
 
-    fun discover(root: Any): Discovery {
-        val rootRect = rect(root) ?: return Discovery(null, emptyList(), emptyList())
+    fun discover(root: Any, wantedTags: Set<String>): Discovery {
+        val rootRect = rect(root) ?: return Discovery(emptyMap(), emptyList(), emptyList())
         val unit = (rootRect[2] - rootRect[0]).coerceAtLeast(1f)
 
-        var panel: Any? = null
+        val containers = LinkedHashMap<String, Any>()
         val circles = ArrayList<Any>()
         val big = ArrayList<String>()
         var visited = 0
@@ -105,9 +109,8 @@ object ComposeSemantics {
                 val width = bounds[2] - bounds[0]
                 val height = bounds[3] - bounds[1]
                 val info = info(node)
-                if (panel == null && info.tag != null && width >= 0.75f * unit && height >= 0.2f * unit) {
-                    panel = node
-                }
+                val tag = info.tag?.substringAfter("id/")
+                if (tag != null && tag in wantedTags && tag !in containers) containers[tag] = node
                 if (width >= 0.45f * unit && height >= 0.09f * unit && big.size < MAX_BIG) {
                     big.add(describe(depth, node, bounds, info))
                 }
@@ -120,7 +123,7 @@ object ComposeSemantics {
         }
 
         walk(root, 0)
-        return Discovery(panel, circles, big)
+        return Discovery(containers, circles, big)
     }
 
     private fun isTile(info: NodeInfo, width: Float, height: Float, unit: Float): Boolean =

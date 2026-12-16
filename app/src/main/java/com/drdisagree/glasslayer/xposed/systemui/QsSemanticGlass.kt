@@ -4,6 +4,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
 import com.drdisagree.glasslayer.data.source.PrefKeys
 import com.drdisagree.glasslayer.xposed.glass.ComposeLiquidGlass
 import com.drdisagree.glasslayer.xposed.hook.Guard
@@ -12,39 +13,62 @@ import com.drdisagree.glasslayer.xposed.hook.hookAllBefore
 import java.lang.ref.WeakReference
 
 /**
- * PROTOTYPE: glass behind Samsung's Quick Settings panel and tile circles on One UI 8.5.
+ * Glass behind Samsung's Quick Settings panel on One UI 8.5.
  *
  * Samsung's QS is a single AndroidComposeView inside QSContainerImpl, so there are no per-tile
  * Views and hooks on Compose functions were never effective on this build. Instead this hooks the
  * container's dispatchDraw (a plain View draw hook, the same mechanism as NotificationGlass),
- * reads where the panel and tiles are from Compose's semantics tree (see [ComposeSemantics]) and
- * draws glass behind the container's children. Samsung's own translucent fills draw on top.
+ * reads where the panels are from Compose's semantics tree (see [ComposeSemantics]) and draws
+ * glass behind the container's children. Samsung's own translucent fills draw on top.
  *
- * Follows the existing "Tiles" surface toggle. Corner radius of the panel is an estimate
- * ([PANEL_RADIUS_DP]); tile circles use their exact bounds.
+ * Containers are found by their Compose TestTag and each follows an existing GlassLayer surface:
+ *   tile_layout_background            -> Tiles       (panel, plus a circle behind every tile)
+ *   BrightBarWithTile, VolumeBarWithTile -> Brightness
+ *   media_player_container            -> Media
+ *   multisim_preferred_bar_container  -> Footer
+ * Corner radii are estimates (see [Spec.radiusDp]); tile circles use their exact bounds.
  *
  * ComposeLiquidGlass keeps ONE rect per view and uses the union of those rects as the screen
  * area to capture for the backdrop. Drawing many pieces on one view would leave that rect at the
- * last piece, so a final zero-alpha piece covering the whole panel is issued: the renderer draws
- * nothing for alpha <= 0, but the view's rect (and therefore the capture area) covers every tile.
+ * last piece, so a final zero-alpha piece covering everything drawn is issued: the renderer draws
+ * nothing for alpha <= 0, but the view's rect (and therefore the capture area) covers every piece.
  */
 object QsSemanticGlass {
 
     private const val CONTAINER = "${SystemUiModule.PACKAGE}.qs.QSContainerImpl"
     private const val COMPOSE_VIEW = "androidx.compose.ui.platform.AndroidComposeView"
 
-    private const val PANEL_RADIUS_DP = 28f
+    private const val TAG_PANEL = "tile_layout_background"
+
     private const val DISCOVERY_MS = 100L
     private const val MIN_ALPHA = 0.02f
+    private const val MAX_DISCOVERY_LOGS = 3
 
-    private const val KEY_PANEL = 7000
     private const val KEY_TILE = 7100
     private const val KEY_UNION = 7999
-    private const val MAX_DISCOVERY_LOGS = 4
+
+    /** A container located by its Compose TestTag and the GlassLayer surface it follows. */
+    private class Spec(
+        val tag: String,
+        val key: Int,
+        val surfaceKey: String,
+        val radiusDp: Float,
+        val enabled: () -> Boolean
+    )
+
+    private val specs = listOf(
+        Spec(TAG_PANEL, 7000, PrefKeys.TILES, 28f) { GlassConfig.tilesActive },
+        Spec("BrightBarWithTile", 7001, PrefKeys.BRIGHTNESS, 36f) { GlassConfig.brightnessActive },
+        Spec("VolumeBarWithTile", 7002, PrefKeys.BRIGHTNESS, 36f) { GlassConfig.brightnessActive },
+        Spec("media_player_container", 7003, PrefKeys.MEDIA, 36f) { GlassConfig.mediaActive },
+        Spec("multisim_preferred_bar_container", 7004, PrefKeys.FOOTER, 36f) { GlassConfig.footerActive }
+    )
+
+    private val wantedTags = specs.map { it.tag }.toSet()
 
     private var composeRef: WeakReference<View>? = null
     private var lastDiscovery = 0L
-    private var panel: Any? = null
+    private var containers: Map<String, Any> = emptyMap()
     private var circles: List<Any> = emptyList()
 
     private var bestScore = -1
@@ -63,7 +87,7 @@ object QsSemanticGlass {
     }
 
     private fun draw(view: View, canvas: Canvas) {
-        if (!GlassConfig.tilesActive || !view.isShown) return
+        if (!view.isShown || specs.none { it.enabled() }) return
         val compose = findCompose(view) ?: return
         val alpha = effectiveAlpha(compose, view)
         if (alpha <= MIN_ALPHA) return
@@ -73,7 +97,7 @@ object QsSemanticGlass {
             lastDiscovery = now
             discover(compose)
         }
-        val panelNode = panel ?: return
+        if (containers.isEmpty()) return
 
         val composeLocation = IntArray(2)
         val viewLocation = IntArray(2)
@@ -81,55 +105,72 @@ object QsSemanticGlass {
         view.getLocationInWindow(viewLocation)
         val dx = (composeLocation[0] - viewLocation[0]).toFloat()
         val dy = (composeLocation[1] - viewLocation[1]).toFloat()
-
-        val bounds = ComposeSemantics.rect(panelNode) ?: return
-        val left = bounds[0] + dx
-        val top = bounds[1] + dy
-        val right = bounds[2] + dx
-        val bottom = bounds[3] + dy
-        val width = right - left
-        val height = bottom - top
-        if (width <= 0f || height <= 0f) return
-
-        val surface = GlassConfig.surface(PrefKeys.TILES)
         val density = view.resources.displayMetrics.density
-        val panelRadius = minOf(PANEL_RADIUS_DP * density, width / 2f, height / 2f)
 
-        frames++
-        val drawn = ComposeLiquidGlass.drawView(
-            view, canvas, left, top, width, height,
-            FloatArray(8) { panelRadius },
-            surface.blurRadiusPx, Color.TRANSPARENT, surface.style, alpha, KEY_PANEL
-        )
-        if (drawn) panelDrawn++ else panelPending++
+        var unionLeft = Float.MAX_VALUE
+        var unionTop = Float.MAX_VALUE
+        var unionRight = -Float.MAX_VALUE
+        var unionBottom = -Float.MAX_VALUE
 
-        // Tiles outside the panel (hidden rows) exist in the semantics tree, so clip to the panel.
-        val saved = canvas.save()
-        canvas.clipRect(left, top, right, bottom)
-        circles.forEachIndexed { index, node ->
-            val tile = ComposeSemantics.rect(node) ?: return@forEachIndexed
-            val tileWidth = tile[2] - tile[0]
-            val tileHeight = tile[3] - tile[1]
-            if (tileWidth <= 0f || tileHeight <= 0f) return@forEachIndexed
-            val radius = minOf(tileWidth, tileHeight) / 2f
-            ComposeLiquidGlass.drawView(
-                view, canvas, tile[0] + dx, tile[1] + dy, tileWidth, tileHeight,
+        for (spec in specs) {
+            if (!spec.enabled()) continue
+            val node = containers[spec.tag] ?: continue
+            val bounds = ComposeSemantics.rect(node) ?: continue
+            val left = bounds[0] + dx
+            val top = bounds[1] + dy
+            val right = bounds[2] + dx
+            val bottom = bounds[3] + dy
+            val width = right - left
+            val height = bottom - top
+            if (width <= 0f || height <= 0f) continue
+
+            val surface = GlassConfig.surface(spec.surfaceKey)
+            val radius = minOf(spec.radiusDp * density, width / 2f, height / 2f)
+            val drawn = ComposeLiquidGlass.drawView(
+                view, canvas, left, top, width, height,
                 FloatArray(8) { radius },
-                surface.blurRadiusPx, Color.TRANSPARENT, surface.style, alpha, KEY_TILE + index
+                surface.blurRadiusPx, Color.TRANSPARENT, surface.style, alpha, spec.key
             )
-        }
-        canvas.restoreToCount(saved)
+            if (spec.tag == TAG_PANEL) {
+                frames++
+                if (drawn) panelDrawn++ else panelPending++
 
+                // Tiles outside the panel (hidden rows) exist in the semantics tree, so clip to it.
+                val saved = canvas.save()
+                canvas.clipRect(left, top, right, bottom)
+                circles.forEachIndexed { index, tile ->
+                    val tileBounds = ComposeSemantics.rect(tile) ?: return@forEachIndexed
+                    val tileWidth = tileBounds[2] - tileBounds[0]
+                    val tileHeight = tileBounds[3] - tileBounds[1]
+                    if (tileWidth <= 0f || tileHeight <= 0f) return@forEachIndexed
+                    val tileRadius = minOf(tileWidth, tileHeight) / 2f
+                    ComposeLiquidGlass.drawView(
+                        view, canvas, tileBounds[0] + dx, tileBounds[1] + dy, tileWidth, tileHeight,
+                        FloatArray(8) { tileRadius },
+                        surface.blurRadiusPx, Color.TRANSPARENT, surface.style, alpha, KEY_TILE + index
+                    )
+                }
+                canvas.restoreToCount(saved)
+            }
+
+            unionLeft = minOf(unionLeft, left)
+            unionTop = minOf(unionTop, top)
+            unionRight = maxOf(unionRight, right)
+            unionBottom = maxOf(unionBottom, bottom)
+        }
+        if (unionRight <= unionLeft || unionBottom <= unionTop) return
+
+        val marker = GlassConfig.surface(PrefKeys.TILES)
         ComposeLiquidGlass.drawView(
-            view, canvas, left, top, width, height,
+            view, canvas, unionLeft, unionTop, unionRight - unionLeft, unionBottom - unionTop,
             FloatArray(8),
-            surface.blurRadiusPx, Color.TRANSPARENT, surface.style, 0f, KEY_UNION
+            marker.blurRadiusPx, Color.TRANSPARENT, marker.style, 0f, KEY_UNION
         )
 
         if (frames == 200 || frames == 1500) {
             HookEnv.log(
                 "QSG stats frames=$frames panelDrawn=$panelDrawn panelPending=$panelPending " +
-                    "tiles=${circles.size} alpha=$alpha"
+                    "containers=${containers.keys} tiles=${circles.size} alpha=$alpha"
             )
         }
     }
@@ -137,22 +178,19 @@ object QsSemanticGlass {
     private fun discover(compose: View) {
         val root = ComposeSemantics.root(compose)
         if (root == null) {
-            panel = null
+            containers = emptyMap()
             circles = emptyList()
             return
         }
-        val found = ComposeSemantics.discover(root)
-        panel = found.panel
+        val found = ComposeSemantics.discover(root, wantedTags)
+        containers = found.containers
         circles = found.circles
 
-        val score = found.bigNodes.size * 100 + found.circles.size
+        val score = found.containers.size * 100 + found.circles.size
         if (score > bestScore && discoveryLogs < MAX_DISCOVERY_LOGS) {
             bestScore = score
             discoveryLogs++
-            HookEnv.log(
-                "QSG discovery#$discoveryLogs panel=${found.panel != null} tiles=${found.circles.size} " +
-                    "big=${found.bigNodes.size}: " + found.bigNodes.joinToString(" | ")
-            )
+            HookEnv.log("QSG discovery#$discoveryLogs containers=${found.containers.keys} tiles=${found.circles.size}")
         }
     }
 
@@ -172,7 +210,7 @@ object QsSemanticGlass {
 
         fun search(view: View, depth: Int): View? {
             if (view.javaClass.name == COMPOSE_VIEW) return view
-            if (view is android.view.ViewGroup && depth < 8) {
+            if (view is ViewGroup && depth < 8) {
                 for (i in 0 until view.childCount) {
                     search(view.getChildAt(i), depth + 1)?.let { return it }
                 }
